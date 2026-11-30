@@ -1,3 +1,11 @@
+# Towson Study Planner with AI-Powered Academic Planning Assistant
+# Christopher Smith
+# Craig Neely
+#
+# Computer Science 661 Generative AI and Large Language Models
+# Final Project
+# Towson University
+
 import csv
 import hashlib
 import hmac
@@ -35,9 +43,10 @@ from pathlib import Path
 import streamlit as st
 from streamlit.errors import StreamlitSecretNotFoundError
 
-
+# .
 st.set_page_config(page_title="Towson Study Planner", page_icon="📚", layout="wide")
 
+# .
 INITIAL_USER_DATA = {
     "courses": [],
     "tasks": [],
@@ -71,14 +80,14 @@ DATABASE_FILE = Path(
 ).expanduser()
 CATALOG_DIRECTORY = Path(__file__).resolve().parent / "catalogs"
 
-
+# Connect to database
 def _connect_database():
     DATABASE_FILE.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     connection = sqlite3.connect(DATABASE_FILE, timeout=30)
     connection.execute("PRAGMA foreign_keys = ON")
     return connection
 
-
+# Initialize Database
 def initialize_database():
     with closing(_connect_database()) as connection:
         connection.executescript(
