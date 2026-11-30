@@ -2,7 +2,7 @@
 # Christopher Smith
 # Craig Neely
 #
-# Computer Science 661 Generative AI and Large Language Models
+# Computer Science 661: Generative AI and Large Language Models
 # Final Project
 # Towson University
 
