@@ -14,7 +14,7 @@ streamlit run streamlit_app.py
 
 Before starting locally, add a Google AI API key to `.streamlit/secrets.toml` as `GOOGLE_API_KEY`. Streamlit deployments can set this key in app secrets; the `GOOGLE_API_KEY` or `GEMINI_API_KEY` server environment variable is also supported. `GEMINI_API_KEY` remains an alternative name for `GOOGLE_API_KEY`. Never commit or expose API keys in source code or client-facing UI.
 
-For local development, copy `.streamlit/secrets.toml.example` to `.streamlit/secrets.toml` and replace the placeholder value. The real secrets file is ignored by Git. Revoke and replace any key that has been shared in chat or committed.
+For local development, copy `.streamlit/secrets.toml.example` to `.streamlit/secrets.toml` and replace the placeholder API key value. The real secrets file is ignored by Git. Revoke and replace any key that has been shared in chat or committed.
 
 The app creates a SQLite database at `~/.student_ai_study_planner/planner.sqlite3`. Set `STUDY_PLANNER_DB` to a path on persistent, private storage when deploying. Usernames and salted password hashes are stored there; syllabus text, course records, and chat history are stored per account. The database file is restricted to the app's operating-system user but is not encrypted, so protect and back up the storage appropriately.
 
