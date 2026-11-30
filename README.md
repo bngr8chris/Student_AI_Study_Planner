@@ -2,6 +2,8 @@
 
 A Streamlit app for turning course deadlines, workload, priorities, and weekly availability into a practical study schedule. The interface uses Towson-inspired black and gold, supports English and Spanish, and includes adjustable text sizing. Individual student accounts keep planner data separate. AI features use a server-side Google AI key. Students do not enter or store provider keys. API usage and limits are shared across users of the configured provider account.
 
+
+
 Students enter their major or intended program when creating an account and can set their academic classification and degree type in **Degree tracker**. The welcome page offers curriculum planning chat before any courses are added. The chat retrieves relevant excerpts from the selected catalog and can use saved courses, degree entries, syllabi, and assignments to recommend future-semester paths appropriate to the student's classification and program.
 
 ## Run locally
@@ -28,6 +30,7 @@ Students create an account from the login screen by entering a username, major o
 
 1. Add courses and set their typical difficulty and personal importance.
 2. Add assignments, exams, and milestones with deadlines and estimated hours. To upload a syllabus, use the single **Upload a syllabus for a class** control on **Tasks**, choose the class it belongs to, and upload a PDF, Markdown, or text file. Syllabi and their analysis stay separated by class; upload a replacement there when a class syllabus changes. The **Courses** page lists every class and its saved extraction—overview, weekly topics, grading, and suggested tasks—in an expandable class card. Google AI analyzes the syllabus; review the proposed tasks on the **Review syllabus results** screen and accept them to add them to your planner. PDF extraction reads selectable text; scanned PDFs need OCR first.
+ text syllabus. Save one syllabus per class in **Courses** so course chat can use it; replace that saved file whenever the class syllabus changes. The Courses page lists every class and keeps its saved extraction—overview, weekly topics, grading, and suggested tasks—together in an expandable class card. Google AI analyzes the syllabus; choose the course first, then review the proposed tasks on the **Review syllabus results** screen and accept them to add them to your planner. PDF extraction reads selectable text; scanned PDFs need OCR first.
 3. Set available study hours for each weekday and a preferred time of day.
 4. Review the priority queue and the rolling 14-day schedule. Each scheduled block is up to one hour and names a concrete activity.
 5. Update completed hours, task status, deadlines, or availability. The schedule is recalculated from the current data on each app update.
@@ -43,4 +46,3 @@ Syllabus review sends up to 30,000 characters of extracted document text to Goog
 
 The **Evaluation** view runs overlapping-deadline and limited-availability scenarios through the same scheduler. It reports work completed by deadlines, tasks schedulable within the planning window, schedule conflicts, daily workload balance, and checks urgency ordering and completion-based replanning.
 
-The sidebar **Menu** dropdown switches between the planner pages. One **Study planner assistant** remains available on every signed-in page, using the same account chat history and the current planner's courses, syllabus materials, tasks, availability, degree progress, and relevant catalog passages. It uses Google AI and streams answers. Direct catalog lookups retrieve fewer passages; longer planning questions include more context. Catalog passages are selected using the student's major, classification, degree type, and question, and include the catalog name and page when available. Scheduling questions include the student's availability, open tasks, and generated study sessions. The app does not send transcript grades; it includes course codes, titles, terms, and statuses from degree entries to help plan. AI suggestions should be checked against the original catalog and syllabus.
