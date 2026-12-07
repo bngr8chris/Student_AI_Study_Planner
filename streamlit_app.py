@@ -10,28 +10,13 @@ import statistics
 import uuid
 from contextlib import closing
 from copy import deepcopy
-from datetime import date, datetime, time, timedelta
+from datetime import date, datetime, time, timedelta, timezone
 from io import BytesIO, StringIO
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
-import streamlit as st
-from openai import OpenAI
-import csv
-import hashlib
-import hmac
-import json
-import os
-import re
-import secrets
-import sqlite3
-import statistics
-import uuid
-from contextlib import closing
-from copy import deepcopy
-from datetime import date, datetime, time, timedelta
-from io import BytesIO, StringIO
-from pathlib import Path
-
+from icalendar import Calendar, Event
+import recurring_ical_events
 import streamlit as st
 from streamlit.errors import StreamlitSecretNotFoundError
 
@@ -41,6 +26,7 @@ st.set_page_config(page_title="Towson Study Planner", page_icon="📚", layout="
 INITIAL_USER_DATA = {
     "courses": [],
     "tasks": [],
+    "calendar_events": [],
     "major": "",
     "academic_classification": "",
     "degree_type": "",
@@ -60,6 +46,9 @@ INITIAL_USER_DATA = {
     "chat_interaction_id": None,
 }
 PERSISTED_USER_DATA_KEYS = tuple(INITIAL_USER_DATA)
+TOWSON_TIMEZONE = ZoneInfo("America/New_York")
+MAX_ICS_FILE_BYTES = 5 * 1024 * 1024
+MAX_IMPORTED_CALENDAR_EVENTS = 2000
 PASSWORD_HASH_ITERATIONS = 310_000
 GOOGLE_GENAI_MODEL = "gemini-3.5-flash-lite"
 GOOGLE_GENAI_HELP_MODEL = GOOGLE_GENAI_MODEL
@@ -210,6 +199,178 @@ def save_user_data(user_id):
             (user_id, serialized_data),
         )
         connection.commit()
+
+
+def _towson_local_datetime(value):
+    if value.tzinfo is None:
+        return value
+    return value.astimezone(TOWSON_TIMEZONE).replace(tzinfo=None)
+
+
+def _calendar_component_to_event(component):
+    if "dtstart" not in component:
+        raise ValueError("A calendar event is missing its start date.")
+
+    start = component.decoded("dtstart")
+    end = component.decoded("dtend") if "dtend" in component else None
+    title = str(component.get("summary", "Untitled event")).strip()
+    if not title:
+        title = "Untitled event"
+    event = {
+        "id": uuid.uuid4().hex,
+        "title": title,
+        "description": str(component.get("description", "")).strip(),
+        "location": str(component.get("location", "")).strip(),
+    }
+
+    if isinstance(start, datetime):
+        start = _towson_local_datetime(start)
+        if end is None:
+            end = start + timedelta(hours=1)
+        if not isinstance(end, datetime):
+            raise ValueError("A timed event must have a timed end.")
+        end = _towson_local_datetime(end)
+        if end <= start:
+            raise ValueError("A calendar event must end after it starts.")
+        event.update(
+            {
+                "all_day": False,
+                "start": start.isoformat(),
+                "end": end.isoformat(),
+            }
+        )
+    elif isinstance(start, date):
+        if end is None:
+            end = start + timedelta(days=1)
+        if isinstance(end, datetime) or not isinstance(end, date):
+            raise ValueError("An all-day event must have an all-day end.")
+        if end <= start:
+            raise ValueError("A calendar event must end after it starts.")
+        event.update(
+            {
+                "all_day": True,
+                "start": start.isoformat(),
+                "end": (end - timedelta(days=1)).isoformat(),
+            }
+        )
+    else:
+        raise ValueError("A calendar event has an unsupported start value.")
+
+    return event
+
+
+def calendar_events_from_ics(raw):
+    if not isinstance(raw, bytes) or len(raw) > MAX_ICS_FILE_BYTES:
+        raise ValueError("The .ics file must be 5 MB or less.")
+    try:
+        calendar = Calendar.from_ical(raw)
+    except (ValueError, TypeError) as exc:
+        raise ValueError("The uploaded file is not a valid .ics calendar.") from exc
+
+    components = calendar.walk("VEVENT")
+    if not components:
+        raise ValueError("The uploaded calendar contains no events.")
+    if len(components) > MAX_IMPORTED_CALENDAR_EVENTS:
+        raise ValueError("The uploaded calendar contains too many events.")
+
+    imported_events = []
+    now = datetime.now(TOWSON_TIMEZONE)
+    recurrence_end = now + timedelta(days=366)
+    for component in components:
+        if "rrule" not in component:
+            imported_events.append(_calendar_component_to_event(component))
+            continue
+
+        rule = component["rrule"]
+        frequency_value = rule.get("FREQ", "")
+        if isinstance(frequency_value, (list, tuple)):
+            frequency_value = frequency_value[0] if frequency_value else ""
+        frequency = str(frequency_value).upper()
+        if frequency not in {"DAILY", "WEEKLY", "MONTHLY", "YEARLY"}:
+            raise ValueError(
+                "Only daily, weekly, monthly, and yearly recurring events can be imported."
+            )
+        if "rdate" in component:
+            raise ValueError("Recurring events with extra dates cannot be imported.")
+        if any(
+            isinstance(rule.get(part), (list, tuple))
+            and len(rule[part]) > 1
+            for part in ("BYHOUR", "BYMINUTE", "BYSECOND")
+        ):
+            raise ValueError(
+                "Recurring events with multiple times per day cannot be imported."
+            )
+        one_event_calendar = Calendar()
+        one_event_calendar.add("version", "2.0")
+        one_event_calendar.add_component(deepcopy(component))
+        occurrences = recurring_ical_events.of(one_event_calendar).between(
+            now, recurrence_end
+        )
+        if len(occurrences) > 366:
+            raise ValueError(
+                "A recurring event creates too many entries in the next year."
+            )
+        imported_events.extend(
+            _calendar_component_to_event(occurrence)
+            for occurrence in occurrences
+        )
+        if len(imported_events) > MAX_IMPORTED_CALENDAR_EVENTS:
+            raise ValueError("The uploaded calendar contains too many events.")
+
+    return imported_events
+
+
+def calendar_events_to_ics(events, sessions):
+    calendar = Calendar()
+    calendar.add("prodid", "-//Towson Study Planner//EN")
+    calendar.add("version", "2.0")
+
+    def add_event(title, start, end, description="", location="", all_day=False):
+        item = Event()
+        item.add("uid", f"{uuid.uuid4().hex}@towson-study-planner")
+        item.add("summary", title)
+        item.add("dtstamp", datetime.now(timezone.utc))
+        if all_day:
+            item.add("dtstart", date.fromisoformat(start))
+            item.add("dtend", date.fromisoformat(end) + timedelta(days=1))
+        else:
+            local_start = datetime.fromisoformat(start).replace(tzinfo=TOWSON_TIMEZONE)
+            local_end = datetime.fromisoformat(end).replace(tzinfo=TOWSON_TIMEZONE)
+            item.add("dtstart", local_start.astimezone(timezone.utc))
+            item.add("dtend", local_end.astimezone(timezone.utc))
+        if description:
+            item.add("description", description)
+        if location:
+            item.add("location", location)
+        calendar.add_component(item)
+
+    for event in events:
+        add_event(
+            event["title"],
+            event["start"],
+            event["end"],
+            description=event.get("description", ""),
+            location=event.get("location", ""),
+            all_day=event.get("all_day", False),
+        )
+
+    for session in sessions:
+        start_time = datetime.strptime(session["start"], "%I:%M %p").time()
+        end_time = datetime.strptime(session["end"], "%I:%M %p").time()
+        start = datetime.combine(
+            session["date"], start_time, tzinfo=TOWSON_TIMEZONE
+        ).replace(tzinfo=None)
+        end = datetime.combine(
+            session["date"], end_time, tzinfo=TOWSON_TIMEZONE
+        ).replace(tzinfo=None)
+        add_event(
+            f"{session['course']}: {session['activity']}",
+            start.isoformat(),
+            end.isoformat(),
+            description=f"Study planner session ({session['minutes']} minutes).",
+        )
+
+    return calendar.to_ical()
 
 
 def configured_google_api_key():
@@ -424,38 +585,77 @@ st.session_state.setdefault("chat_interaction_id", None)
 st.markdown(
     """
     <style>
-    :root { --ink: #171717; --muted: #4b3a08; --paper: #f2c340; --line: #9b7500; --gold: #ffc82e; --gold-deep: #e0a900; }
-    html, body, [class*="css"] { font-family: 'DM Sans', sans-serif; color: var(--ink); }
-    .stApp { background-color: var(--paper); background-image: linear-gradient(rgba(18, 18, 18, .3), rgba(18, 18, 18, .3)), url('/app/static/campus.svg'); background-position: center; background-size: cover; background-attachment: fixed; }
-    .main .block-container { background: rgba(255, 200, 46, .94); border: 1px solid #171717; border-radius: 8px; box-shadow: 0 8px 26px rgba(20, 16, 5, .3); margin-top: 1rem; margin-bottom: 1rem; padding: 1.5rem 2rem 2rem; }
-    [data-testid="stSidebar"] { background: #171717; }
-    [data-testid="stSidebar"] * { color: var(--gold); }
+    :root { --ink: #202124; --muted: #5f6368; --paper: #eef2f6; --surface: #ffffff; --line: #cbd2d9; --gold: #f0b429; --gold-deep: #a85f00; --sidebar: #202124; }
+    html, body, [class*="css"] { font-family: 'DM Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; color: var(--ink); }
+    .stApp { background: var(--paper); color: var(--ink); }
+    .stApp p, .stApp li, .stApp label, .stApp caption, .stApp span { color: var(--ink); }
+    .main .block-container { background: var(--surface); border: 1px solid var(--line); border-radius: 8px; box-shadow: 0 8px 24px rgba(32, 33, 36, .12); margin-top: 1rem; margin-bottom: 1rem; padding: 1.5rem 2rem 2rem; }
+    [data-testid="stSidebar"] { background: var(--sidebar); border-right: 1px solid #111111; }
+    [data-testid="stSidebar"] * { color: #f8fafc; }
     [data-testid="stSidebar"] [data-testid="stRadio"] label { border-radius: 5px; padding: .25rem .4rem; }
-    [data-testid="stSidebar"] [aria-checked="true"] p { color: var(--gold); font-weight: 700; }
-    h1, h2, h3 { color: var(--ink); }
-    h1 { font-family: 'Newsreader', Georgia, serif; font-weight: 500; }
-    .app-masthead { display: flex; align-items: center; gap: 1rem; background: #171717; border-left: 9px solid var(--gold); border-radius: 5px; color: var(--gold); margin: 0 0 1.4rem; padding: .85rem 1.15rem; }
-    .app-masthead .masthead-mark { color: #171717; background: var(--gold); font: 700 1.05rem 'DM Sans', sans-serif; padding: .5rem; }
-    .app-masthead .masthead-kicker { color: var(--gold); font: 500 .72rem 'DM Mono', monospace; text-transform: uppercase; }
-    .app-masthead h1 { color: var(--gold); font-size: calc(var(--ui-font-size, 1rem) * 1.55); margin: 0; }
-    .eyebrow { color: #8a6500; font: 500 calc(var(--ui-font-size, 1rem) * .82) 'DM Mono', monospace; text-transform: uppercase; }
+    [data-testid="stSidebar"] [aria-checked="true"] p { color: #ffd166; font-weight: 700; }
+    [data-testid="stSidebar"] [data-baseweb="select"] > div, [data-testid="stSidebar"] input { background: #34363a !important; color: #ffffff !important; border-color: #7a7f87 !important; }
+    h1, h2, h3, h4, h5, h6 { color: var(--ink) !important; }
+    h1 { font-family: 'Newsreader', Georgia, serif; font-weight: 600; }
+    .app-masthead { display: flex; align-items: center; gap: 1rem; background: #202124; border-left: 9px solid var(--gold); border-radius: 5px; color: #ffffff; margin: 0 0 1.4rem; padding: .85rem 1.15rem; }
+    .app-masthead .masthead-mark { color: #202124; background: var(--gold); font: 700 1.05rem 'DM Sans', sans-serif; padding: .5rem; }
+    .app-masthead .masthead-kicker { color: #ffd166; font: 600 .72rem 'DM Mono', monospace; text-transform: uppercase; }
+    .app-masthead h1 { color: #ffffff !important; font-size: calc(var(--ui-font-size, 1rem) * 1.55); margin: 0; }
+    .eyebrow { color: #825300; font: 600 calc(var(--ui-font-size, 1rem) * .82) 'DM Mono', monospace; text-transform: uppercase; }
     .subtle { color: var(--muted); font-size: var(--ui-font-size, 1rem); }
-    .metric-label { color: var(--muted); font: 500 .72rem 'DM Mono', monospace; text-transform: uppercase; }
-    div[data-testid="stMetric"] { background: #ffe080; border: 1px solid #171717; border-radius: 5px; padding: .8rem 1rem; }
-    div[data-testid="stMetric"] label { color: #171717; }
-    div[data-testid="stMetric"] [data-testid="stMetricValue"] { color: #000 !important; }
-    .stApp button { background: var(--gold); border-color: #171717; color: #171717; }
-    div.stButton > button[kind="primary"] { background: var(--gold); border-color: #171717; color: #171717; font-weight: 700; }
-    div[data-testid="stForm"], div[data-testid="stExpander"] { background: #ffdc69; border: 1px solid #171717; border-radius: 6px; padding: .8rem; }
-    .stApp [data-testid="stTextInput"] input, .stApp [data-testid="stNumberInput"] input, .stApp [data-testid="stDateInput"] input, .stApp textarea, .stApp [data-baseweb="select"] > div { background: #ffe89b !important; color: #171717 !important; border-color: #171717 !important; }
-    .stApp [data-testid="stTextInput"] input::placeholder, .stApp textarea::placeholder { color: #4b3a08 !important; opacity: 1; }
-    .stApp [data-testid="stFileUploader"] section, .stApp [data-testid="stDataEditor"] { background: #ffe080; color: #171717; border-color: #171717; }
-    .stApp [data-testid="stFileUploader"] section * { color: #171717; }
-    .stApp [data-testid="stDataEditor"] * { color: #171717; }
-    .stApp [data-testid="stAlert"] { background: #ffe080; color: #171717; border-color: #171717; }
-    .stApp [data-testid="stAlert"] * { color: #171717; }
-    @media (max-width: 768px) { .stApp { background-attachment: scroll; background-position: center top; } }
+    .metric-label { color: var(--muted); font: 600 .72rem 'DM Mono', monospace; text-transform: uppercase; }
+    div[data-testid="stMetric"] { background: #fff8df; border: 1px solid #d7ad45; border-radius: 6px; padding: .8rem 1rem; }
+    div[data-testid="stMetric"] label, div[data-testid="stMetric"] [data-testid="stMetricValue"] { color: #202124 !important; }
+    .stApp button { background: var(--gold); border: 1px solid #8a5a00; color: #202124; font-weight: 700; }
+    .stApp button:hover { background: #ffd166; border-color: #5f4300; color: #202124; }
+    div.stButton > button[kind="primary"] { background: #d99a17; border-color: #805300; color: #202124; font-weight: 700; }
+    div[data-testid="stForm"], div[data-testid="stExpander"] { background: #f8fafc; border: 1px solid var(--line); border-radius: 6px; padding: .8rem; }
+    .stApp [data-testid="stTextInput"] input, .stApp [data-testid="stNumberInput"] input, .stApp [data-testid="stDateInput"] input, .stApp textarea, .stApp [data-baseweb="select"] > div { background: #ffffff !important; color: #202124 !important; border-color: #76808a !important; }
+    .stApp [data-testid="stTextInput"] input::placeholder, .stApp textarea::placeholder { color: #68727d !important; opacity: 1; }
+    .stApp [data-testid="stFileUploader"] section, .stApp [data-testid="stDataEditor"], div[data-testid="stDataFrame"] { background: #ffffff; color: #202124; border-color: var(--line); }
+    .stApp [data-testid="stFileUploader"] section *, .stApp [data-testid="stDataEditor"] *, div[data-testid="stDataFrame"] * { color: #202124; }
+    .stApp [data-testid="stAlert"] { background: #edf4ff; color: #202124; border: 1px solid #7da5d8; }
+    .stApp [data-testid="stAlert"] * { color: #202124; }
+    .stApp [data-baseweb="tab"] { color: #202124; }
+    .stApp [data-baseweb="tab"][aria-selected="true"] { color: #202124; border-bottom-color: #a85f00; }
+    [data-testid="stChatMessage"] { background: #f7f9fb; border: 1px solid var(--line); color: #202124; }
+    [data-testid="stChatMessage"] * { color: #202124; }
+    [data-testid="stChatInput"] textarea { background: #ffffff !important; color: #202124 !important; }
+
+    /* Explicit final contrast rules for menus, controls, tables, and button labels. */
+    .stApp, .main, .main .block-container, [data-testid="stMainBlockContainer"] { color: #202124; }
+    .stApp p, .stApp li, .stApp caption, .stApp label, .stApp small,
+    .stApp dt, .stApp dd, .stApp th, .stApp td { color: #202124; }
+    .stApp [data-baseweb="select"] *, .stApp [data-baseweb="menu"] * { color: #202124 !important; }
+    .stApp [data-baseweb="popover"] { background: #ffffff; }
+    .stApp [data-baseweb="menu"] { background: #ffffff; }
+    .stApp [data-baseweb="option"] { background: #ffffff; color: #202124 !important; }
+    .stApp [data-baseweb="option"]:hover, .stApp [data-baseweb="option"][aria-selected="true"] { background: #fff1c4; color: #202124 !important; }
+    .stApp [data-baseweb="radio"] span, .stApp [data-baseweb="checkbox"] span { color: #202124; }
+    .stApp button, .stApp button * { color: #202124 !important; }
+    .stApp button:disabled, .stApp button:disabled * { color: #4f5459 !important; background: #dfe3e7 !important; }
+    [data-testid="stSidebar"] p, [data-testid="stSidebar"] span,
+    [data-testid="stSidebar"] label, [data-testid="stSidebar"] small,
+    [data-testid="stSidebar"] caption, [data-testid="stSidebar"] [data-testid="stMarkdownContainer"] * { color: #ffffff !important; }
+    [data-testid="stSidebar"] [aria-checked="true"] p,
+    [data-testid="stSidebar"] [aria-selected="true"] p,
+    [data-testid="stSidebar"] [data-baseweb="select"] *,
+    [data-testid="stSidebar"] button, [data-testid="stSidebar"] button * { color: #202124 !important; }
+    [data-testid="stSidebar"] [data-testid="stRadio"] label { background: #34363a; }
+    [data-testid="stSidebar"] [aria-checked="true"] label { background: #fff1c4; }
+    [data-testid="stSidebar"] [aria-checked="true"] p { color: #202124 !important; }
+    [data-testid="stSidebar"] [data-baseweb="select"] > div { background: #34363a !important; }
+    [data-testid="stSidebar"] [data-baseweb="select"] > div * { color: #ffffff !important; }
+    [data-testid="stSidebar"] [data-baseweb="menu"] *, [data-testid="stSidebar"] [data-baseweb="popover"] * { color: #202124 !important; }
+    [data-testid="stSidebar"] button { background: #f0b429 !important; border: 1px solid #ffd166 !important; }
+    [data-testid="stSidebar"] button:hover { background: #ffd166 !important; }
+    [data-testid="stTable"] th, [data-testid="stTable"] td,
+    [data-testid="stDataFrame"] th, [data-testid="stDataFrame"] td,
+    [role="grid"] th, [role="grid"] td { background: #ffffff; color: #202124 !important; }
+    [data-testid="stTable"] th, [data-testid="stDataFrame"] th,
+    [role="grid"] th { background: #edf1f5; font-weight: 700; }
     hr { border-color: var(--line); }
+    @media (max-width: 768px) { .main .block-container { margin: .25rem; padding: 1rem; } }
     </style>
     """,
     unsafe_allow_html=True,
@@ -480,12 +680,41 @@ st.markdown(
 
 SPANISH = {
     "Overview": "Resumen", "Courses": "Cursos", "Tasks": "Tareas", "Availability": "Disponibilidad",
-    "Study plan": "Plan de estudio", "Evaluation": "Evaluación", "Degree tracker": "Progreso académico",
+    "Study plan": "Plan de estudio", "Calendar": "Calendario",
+    "Evaluation": "Evaluación", "Degree tracker": "Progreso académico",
     "Study planner": "Planificador de estudio", "Towson Study Planner": "Planificador de estudio de Towson",
     "Towson University": "Universidad Towson", "Navigate": "Navegar", "Menu": "Menú", "Language": "Idioma",
     "Text size": "Tamaño del texto", "Standard": "Estándar", "Large": "Grande", "Extra large": "Muy grande",
     "Your semester, made manageable": "Organiza tu semestre, paso a paso",
     "A clear next step for every course, adjusted to the time you actually have.": "Un próximo paso claro para cada curso, según el tiempo que realmente tienes.",
+    "Add calendar event": "Agregar evento al calendario", "Calendar events": "Eventos del calendario",
+    "Event title": "Título del evento", "Start date": "Fecha de inicio", "Start time": "Hora de inicio",
+    "End date": "Fecha de finalización", "End time": "Hora de finalización", "All day": "Todo el día",
+    "Description": "Descripción", "Location": "Ubicación", "Save event": "Guardar evento",
+    "Delete event": "Eliminar evento", "Edit event": "Editar evento",
+    "Event title is required.": "El título del evento es obligatorio.",
+    "The event end must be after its start.": "El evento debe finalizar después de comenzar.",
+    "No calendar events yet.": "Todavía no hay eventos en el calendario.",
+    "Import an .ics calendar": "Importar un calendario .ics",
+    "Import calendar": "Importar calendario", "Export calendar as .ics": "Exportar calendario como .ics",
+    "Add personal events, import an .ics calendar, or export your events with your study sessions.": "Agrega eventos personales, importa un calendario .ics o exporta tus eventos junto con las sesiones de estudio.",
+    "Export includes your saved events and the next 14 days of study sessions.": "La exportación incluye tus eventos guardados y las sesiones de estudio de los próximos 14 días.",
+    "Imported {count} calendar events.": "Se importaron {count} eventos del calendario.",
+    "The uploaded file is not a valid .ics calendar.": "El archivo subido no es un calendario .ics válido.",
+    "The uploaded calendar contains no events.": "El calendario subido no contiene eventos.",
+    "Could not import calendar: {error}": "No se pudo importar el calendario: {error}",
+    "The .ics file must be 5 MB or less.": "El archivo .ics debe pesar 5 MB o menos.",
+    "The uploaded calendar contains too many events.": "El calendario subido contiene demasiados eventos.",
+    "A calendar event is missing its start date.": "A un evento del calendario le falta la fecha de inicio.",
+    "A timed event must have a timed end.": "Un evento con hora debe tener una hora de finalización.",
+    "An all-day event must have an all-day end.": "Un evento de todo el día debe tener una fecha de finalización de todo el día.",
+    "A calendar event must end after it starts.": "Un evento del calendario debe finalizar después de comenzar.",
+    "A calendar event has an unsupported start value.": "Un evento del calendario tiene una fecha de inicio no compatible.",
+    "Only daily, weekly, monthly, and yearly recurring events can be imported.": "Solo se pueden importar eventos recurrentes diarios, semanales, mensuales y anuales.",
+    "Recurring events with extra dates cannot be imported.": "No se pueden importar eventos recurrentes con fechas adicionales.",
+    "Recurring events with multiple times per day cannot be imported.": "No se pueden importar eventos recurrentes con varias horas al día.",
+    "A recurring event creates too many entries in the next year.": "Un evento recurrente genera demasiadas entradas para el próximo año.",
+    "Download calendar": "Descargar calendario",
     "Courses": "Cursos", "Open tasks": "Tareas abiertas", "Hours remaining": "Horas restantes",
     "Past due": "Vencidas", "Needs attention": "Requiere atención", "Priority queue": "Tareas prioritarias",
     "Add a course and a deadline to build your first plan.": "Agrega un curso y una fecha límite para crear tu primer plan.",
@@ -1458,6 +1687,214 @@ def render_availability():
         st.success(tr("Availability saved. Your plan is updated."))
 
 
+def render_calendar():
+    st.markdown(f'<div class="eyebrow">{tr("04 / Your schedule")}</div>', unsafe_allow_html=True)
+    st.title(tr("Calendar"))
+    st.caption(tr("Add personal events, import an .ics calendar, or export your events with your study sessions."))
+
+    with st.form("add_calendar_event_form", clear_on_submit=True):
+        title = st.text_input(tr("Event title"))
+        all_day = st.checkbox(tr("All day"))
+        start_col, end_col = st.columns(2)
+        start_date = start_col.date_input(tr("Start date"), value=date.today())
+        end_date = end_col.date_input(tr("End date"), value=date.today())
+        start_time = start_col.time_input(tr("Start time"), value=time(9, 0))
+        end_time = end_col.time_input(tr("End time"), value=time(10, 0))
+        location = st.text_input(tr("Location"))
+        description = st.text_area(tr("Description"))
+        submitted = st.form_submit_button(tr("Add calendar event"), type="primary")
+
+    if submitted:
+        if not title.strip():
+            st.error(tr("Event title is required."))
+        elif all_day and end_date < start_date:
+            st.error(tr("The event end must be after its start."))
+        elif not all_day and datetime.combine(end_date, end_time) <= datetime.combine(start_date, start_time):
+            st.error(tr("The event end must be after its start."))
+        else:
+            if all_day:
+                event_start = start_date.isoformat()
+                event_end = end_date.isoformat()
+            else:
+                event_start = datetime.combine(start_date, start_time).isoformat()
+                event_end = datetime.combine(end_date, end_time).isoformat()
+            st.session_state.calendar_events.append(
+                {
+                    "id": uuid.uuid4().hex,
+                    "title": title.strip(),
+                    "start": event_start,
+                    "end": event_end,
+                    "all_day": all_day,
+                    "location": location.strip(),
+                    "description": description.strip(),
+                }
+            )
+            st.rerun()
+
+    st.subheader(tr("Import an .ics calendar"))
+    calendar_file = st.file_uploader(
+        tr("Import an .ics calendar"), type=["ics"], key="calendar_upload"
+    )
+    if st.button(tr("Import calendar"), disabled=calendar_file is None):
+        try:
+            imported_events = calendar_events_from_ics(calendar_file.getvalue())
+        except (ValueError, TypeError, KeyError) as exc:
+            st.error(
+                tr("Could not import calendar: {error}").format(error=tr(str(exc)))
+            )
+        else:
+            event_keys = {
+                (event["title"], event["start"], event["end"], event.get("all_day", False))
+                for event in st.session_state.calendar_events
+            }
+            new_events = []
+            for event in imported_events:
+                event_key = (
+                    event["title"],
+                    event["start"],
+                    event["end"],
+                    event.get("all_day", False),
+                )
+                if event_key not in event_keys:
+                    new_events.append(event)
+                    event_keys.add(event_key)
+            st.session_state.calendar_events.extend(new_events)
+            st.success(
+                tr("Imported {count} calendar events.").format(
+                    count=len(new_events)
+                )
+            )
+
+    st.subheader(tr("Calendar events"))
+    calendar_events = sorted(
+        st.session_state.calendar_events,
+        key=lambda event: (event["start"], event["title"].casefold()),
+    )
+    if not calendar_events:
+        st.info(tr("No calendar events yet."))
+    for event in calendar_events:
+        all_day_event = event.get("all_day", False)
+        if all_day_event:
+            start_value = date.fromisoformat(event["start"])
+            end_value = date.fromisoformat(event["end"])
+            event_time_label = tr("All day")
+        else:
+            start_datetime = datetime.fromisoformat(event["start"])
+            end_datetime = datetime.fromisoformat(event["end"])
+            start_value = start_datetime.date()
+            end_value = end_datetime.date()
+            event_time_label = (
+                f"{start_datetime.strftime('%I:%M %p')}–"
+                f"{end_datetime.strftime('%I:%M %p')}"
+            )
+        with st.expander(
+            f"{event['title']} · {start_value.isoformat()} · {event_time_label}"
+        ):
+            revision = st.session_state.get("calendar_revision", 0)
+            editor_key = f"calendar_event_{event['id']}_{revision}"
+            with st.form(f"{editor_key}_form"):
+                updated_title = st.text_input(
+                    tr("Event title"), value=event["title"], key=f"{editor_key}_title"
+                )
+                updated_all_day = st.checkbox(
+                    tr("All day"),
+                    value=all_day_event,
+                    key=f"{editor_key}_all_day",
+                )
+                start_col, end_col = st.columns(2)
+                updated_start_date = start_col.date_input(
+                    tr("Start date"), value=start_value, key=f"{editor_key}_start_date"
+                )
+                updated_end_date = end_col.date_input(
+                    tr("End date"), value=end_value, key=f"{editor_key}_end_date"
+                )
+                updated_start_time = start_col.time_input(
+                    tr("Start time"),
+                    value=start_datetime.time() if not all_day_event else time(9, 0),
+                    key=f"{editor_key}_start_time",
+                )
+                updated_end_time = end_col.time_input(
+                    tr("End time"),
+                    value=end_datetime.time() if not all_day_event else time(10, 0),
+                    key=f"{editor_key}_end_time",
+                )
+                updated_location = st.text_input(
+                    tr("Location"),
+                    value=event.get("location", ""),
+                    key=f"{editor_key}_location",
+                )
+                updated_description = st.text_area(
+                    tr("Description"),
+                    value=event.get("description", ""),
+                    key=f"{editor_key}_description",
+                )
+                save_event = st.form_submit_button(
+                    tr("Save event"), type="primary"
+                )
+            if save_event:
+                if not updated_title.strip():
+                    st.error(tr("Event title is required."))
+                elif updated_all_day and updated_end_date < updated_start_date:
+                    st.error(tr("The event end must be after its start."))
+                elif not updated_all_day and datetime.combine(
+                    updated_end_date, updated_end_time
+                ) <= datetime.combine(updated_start_date, updated_start_time):
+                    st.error(tr("The event end must be after its start."))
+                else:
+                    if updated_all_day:
+                        updated_start = updated_start_date.isoformat()
+                        updated_end = updated_end_date.isoformat()
+                    else:
+                        updated_start = datetime.combine(
+                            updated_start_date, updated_start_time
+                        ).isoformat()
+                        updated_end = datetime.combine(
+                            updated_end_date, updated_end_time
+                        ).isoformat()
+                    for saved_event in st.session_state.calendar_events:
+                        if saved_event["id"] == event["id"]:
+                            saved_event.update(
+                                {
+                                    "title": updated_title.strip(),
+                                    "start": updated_start,
+                                    "end": updated_end,
+                                    "all_day": updated_all_day,
+                                    "location": updated_location.strip(),
+                                    "description": updated_description.strip(),
+                                }
+                            )
+                            break
+                    st.session_state.calendar_revision = revision + 1
+                    st.rerun()
+            if st.button(
+                tr("Delete event"), key=f"{editor_key}_delete"
+            ):
+                st.session_state.calendar_events = [
+                    saved_event
+                    for saved_event in st.session_state.calendar_events
+                    if saved_event["id"] != event["id"]
+                ]
+                st.session_state.calendar_revision = revision + 1
+                st.rerun()
+            if event.get("location"):
+                st.caption(event["location"])
+            if event.get("description"):
+                st.write(event["description"])
+
+    sessions, _ = build_schedule(
+        st.session_state.tasks,
+        st.session_state.availability,
+        st.session_state.preferred_time,
+    )
+    st.caption(tr("Export includes your saved events and the next 14 days of study sessions."))
+    st.download_button(
+        tr("Download calendar"),
+        data=calendar_events_to_ics(st.session_state.calendar_events, sessions),
+        file_name="towson_study_calendar.ics",
+        mime="text/calendar",
+    )
+
+
 def render_plan():
     st.markdown(f'<div class="eyebrow">{tr("04 / The next two weeks")}</div>', unsafe_allow_html=True)
     st.title(tr("Study plan"))
@@ -2081,84 +2518,6 @@ def render_study_planner_assistant():
         with st.chat_message("assistant"):
             st.error(f"{error_message} {exc}")
         st.session_state.chat_messages.append({"role": "assistant", "content": error_message})
-
-
-if st.session_state.get("authenticated_user_id") is None:
-    render_authentication()
-    st.stop()
-
-with st.sidebar:
-    st.markdown(f"## {tr('Fieldnotes')}")
-    st.caption(tr("STUDY PLANNER / 2026"))
-    st.caption(tr("You are signed in as {username}.").format(username=st.session_state["authenticated_username"]))
-    st.button(tr("Log out"), on_click=logout_user)
-    st.divider()
-    st.selectbox(tr("Language"), ["English", "Español"], key="language")
-    scale_options = list(text_sizes)
-    displayed_scales = [tr(value) for value in scale_options]
-    selected_scale = st.selectbox(
-        tr("Text size"), displayed_scales,
-        index=scale_options.index(st.session_state.text_scale),
-        key=f"text_scale_{st.session_state.language}",
-    )
-    st.session_state.text_scale = scale_options[displayed_scales.index(selected_scale)]
-    pages = ["Overview", "Courses", "Tasks", "Availability", "Study plan", "Degree tracker", "Evaluation"]
-    if st.session_state.pending_syllabus_course:
-        pages.append("Review syllabus results")
-    displayed_pages = [tr(value) for value in pages]
-    if st.session_state.active_page not in pages:
-        st.session_state.active_page = "Overview"
-    navigation_target = st.session_state.pop("navigation_target", None)
-    navigation_key = f"navigation_{st.session_state.language}"
-    if navigation_target in pages:
-        st.session_state[navigation_key] = tr(navigation_target)
-    if st.session_state.get(navigation_key) not in displayed_pages:
-        st.session_state[navigation_key] = tr(st.session_state.active_page)
-    selected_page = st.selectbox(
-        tr("Menu"),
-        displayed_pages,
-        key=navigation_key,
-    )
-    page = pages[displayed_pages.index(selected_page)]
-    st.session_state.active_page = page
-    st.divider()
-    st.caption(tr("Priority score"))
-    st.markdown(tr("45% urgency  ·  35% importance  ·  20% difficulty"))
-    st.caption(tr("A completed task leaves the schedule; remaining work is redistributed automatically."))
-
-st.markdown(
-    f'<header class="app-masthead"><span class="masthead-mark">TU</span><div>'
-    f'<div class="masthead-kicker">{tr("Towson University")}</div><h1>{tr("Towson Study Planner")}</h1></div></header>',
-    unsafe_allow_html=True,
-)
-
-if page == "Overview":
-    render_overview()
-elif page == "Courses":
-    render_courses()
-elif page == "Tasks":
-    render_tasks()
-elif page == "Availability":
-    render_availability()
-elif page == "Study plan":
-    render_plan()
-elif page == "Degree tracker":
-    render_degree_tracker()
-elif page == "Review syllabus results":
-    render_syllabus_results()
-else:
-    render_evaluation()
-
-render_study_planner_assistant()
-
-save_user_data(st.session_state["authenticated_user_id"])
-# Show title and description.
-st.title("💬 Chatbot")
-st.write(
-    "This is a simple chatbot that uses OpenAI's GPT-3.5 model to generate responses. "
-    "To use this app, you need to provide an OpenAI API key, which you can get [here](https://platform.openai.com/account/api-keys). "
-    "You can also learn how to build this app step by step by [following our tutorial](https://docs.streamlit.io/develop/tutorials/llms/build-conversational-apps)."
-)
 
 
 WEEKDAYS = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
@@ -3922,7 +4281,7 @@ with st.sidebar:
         key=f"text_scale_{st.session_state.language}",
     )
     st.session_state.text_scale = scale_options[displayed_scales.index(selected_scale)]
-    pages = ["Overview", "Courses", "Tasks", "Availability", "Study plan", "Degree tracker", "Evaluation", "Course chat"]
+    pages = ["Overview", "Courses", "Tasks", "Availability", "Calendar", "Study plan", "Degree tracker", "Evaluation", "Course chat"]
     if st.session_state.pending_syllabus_course:
         pages.append("Review syllabus results")
     displayed_pages = [tr(value) for value in pages]
@@ -3960,6 +4319,8 @@ elif page == "Tasks":
     render_tasks()
 elif page == "Availability":
     render_availability()
+elif page == "Calendar":
+    render_calendar()
 elif page == "Study plan":
     render_plan()
 elif page == "Degree tracker":
