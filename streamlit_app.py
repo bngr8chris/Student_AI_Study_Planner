@@ -21,6 +21,9 @@ from copy import deepcopy
 from datetime import date, datetime, time, timedelta, timezone
 from io import BytesIO, StringIO
 from pathlib import Path
+from urllib.error import URLError
+from urllib.parse import urlencode
+from urllib.request import Request, urlopen
 from zoneinfo import ZoneInfo
 
 from icalendar import Calendar, Event
@@ -56,6 +59,9 @@ INITIAL_USER_DATA = {
 }
 PERSISTED_USER_DATA_KEYS = tuple(INITIAL_USER_DATA)
 TOWSON_TIMEZONE = ZoneInfo("America/New_York")
+TOWSON_EVENTS_API_URL = "https://events.towson.edu/api/2/events"
+TOWSON_EVENTS_CALENDAR_URL = "https://events.towson.edu/"
+TOWSON_REGISTRAR_CALENDAR_URL = "https://www.towson.edu/registrar/calendars/"
 MAX_ICS_FILE_BYTES = 5 * 1024 * 1024
 MAX_IMPORTED_CALENDAR_EVENTS = 2000
 PASSWORD_HASH_ITERATIONS = 310_000
@@ -1696,10 +1702,150 @@ def render_availability():
         st.success(tr("Availability saved. Your plan is updated."))
 
 
+def _towson_event_datetime(value):
+    if not isinstance(value, str) or not value:
+        raise ValueError("Towson events feed returned an event without a valid start time.")
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError as exc:
+        raise ValueError("Towson events feed returned an invalid event date.") from exc
+    if parsed.tzinfo is None:
+        return parsed.replace(tzinfo=TOWSON_TIMEZONE)
+    return parsed.astimezone(TOWSON_TIMEZONE)
+
+
+@st.cache_data(ttl=900, show_spinner=False)
+def fetch_towson_campus_events():
+    now = datetime.now(TOWSON_TIMEZONE)
+    cutoff = now + timedelta(days=30)
+    query = urlencode({"pp": 100, "days": 30, "expand": "event_instances"})
+    request = Request(
+        f"{TOWSON_EVENTS_API_URL}?{query}",
+        headers={"Accept": "application/json", "User-Agent": "Towson Study Planner"},
+    )
+    with urlopen(request, timeout=10) as response:
+        feed_data = response.read(5 * 1024 * 1024 + 1)
+    if len(feed_data) > 5 * 1024 * 1024:
+        raise ValueError("Towson events feed response exceeded the size limit.")
+
+    payload = json.loads(feed_data)
+    if not isinstance(payload, dict) or not isinstance(payload.get("events"), list):
+        raise ValueError("Towson events feed returned an unexpected response.")
+
+    upcoming = []
+    for result in payload["events"]:
+        if not isinstance(result, dict) or not isinstance(result.get("event"), dict):
+            raise ValueError("Towson events feed returned an invalid event.")
+        event = result["event"]
+        if event.get("status") not in (None, "live") or event.get("private"):
+            continue
+        title = event.get("title")
+        instances = event.get("event_instances") or []
+        if not isinstance(title, str) or not title.strip() or not isinstance(instances, list):
+            raise ValueError("Towson events feed returned an invalid event.")
+
+        for occurrence in instances:
+            if not isinstance(occurrence, dict):
+                raise ValueError("Towson events feed returned an invalid event instance.")
+            instance = occurrence.get("event_instance", occurrence)
+            if not isinstance(instance, dict):
+                raise ValueError("Towson events feed returned an invalid event instance.")
+            start = _towson_event_datetime(instance.get("start"))
+            end_value = instance.get("end")
+            end = _towson_event_datetime(end_value) if end_value else None
+            all_day = bool(instance.get("all_day"))
+            if all_day:
+                within_horizon = now.date() <= start.date() <= cutoff.date()
+            else:
+                within_horizon = start <= cutoff and (
+                    end >= now if end else start >= now
+                )
+            if not within_horizon:
+                continue
+            location = next(
+                (
+                    value.strip()
+                    for value in (
+                        event.get("location_name"),
+                        event.get("room_number"),
+                        event.get("address"),
+                        event.get("location"),
+                    )
+                    if isinstance(value, str) and value.strip()
+                ),
+                "",
+            )
+            localist_url = event.get("localist_url", "")
+            if not (
+                isinstance(localist_url, str)
+                and localist_url.startswith(TOWSON_EVENTS_CALENDAR_URL)
+            ):
+                localist_url = ""
+            upcoming.append(
+                {
+                    "title": title.strip(),
+                    "start": start,
+                    "end": end,
+                    "all_day": all_day,
+                    "location": location,
+                    "url": localist_url,
+                }
+            )
+
+    return sorted(upcoming, key=lambda event: (event["start"], event["title"].casefold()))
+
+
+def render_towson_campus_events():
+    st.subheader(tr("Towson campus dates"))
+    st.caption(tr("Upcoming events from Towson's official events calendar, refreshed every 15 minutes."))
+    event_col, academic_col = st.columns(2)
+    event_col.link_button(
+        tr("Towson events calendar"),
+        TOWSON_EVENTS_CALENDAR_URL,
+        use_container_width=True,
+    )
+    academic_col.link_button(
+        tr("Registrar academic calendar"),
+        TOWSON_REGISTRAR_CALENDAR_URL,
+        use_container_width=True,
+    )
+    st.caption(tr("Open the Registrar calendar for academic term dates; they are not included in the events feed."))
+    try:
+        events = fetch_towson_campus_events()
+    except (URLError, OSError, json.JSONDecodeError, ValueError) as exc:
+        st.error(tr("Could not load Towson campus events: {error}").format(error=exc))
+        st.info(tr("Academic dates are available from the official Registrar calendar link above."))
+        return
+
+    if not events:
+        st.info(tr("No upcoming Towson events were found for the next 30 days."))
+        return
+
+    st.caption(tr("Showing the next {count} events.").format(count=min(len(events), 15)))
+    for event in events[:15]:
+        start = event["start"]
+        if event["all_day"]:
+            time_label = tr("All day")
+        else:
+            time_label = start.strftime("%I:%M %p").lstrip("0")
+            if event["end"]:
+                time_label += f"–{event['end'].strftime('%I:%M %p').lstrip('0')}"
+        event_date = start.strftime("%A, %B %d, %Y").replace(" 0", " ")
+        if event["end"] and event["end"].date() != start.date():
+            end_date = event["end"].strftime("%A, %B %d, %Y").replace(" 0", " ")
+            event_date += f" – {end_date}"
+        with st.expander(f"{event['title']} · {event_date} · {time_label}"):
+            if event["location"]:
+                st.write(f"{tr('Location')}: {event['location']}")
+            if event["url"]:
+                st.link_button(tr("View event"), event["url"])
+
+
 def render_calendar():
     st.markdown(f'<div class="eyebrow">{tr("04 / Your schedule")}</div>', unsafe_allow_html=True)
     st.title(tr("Calendar"))
     st.caption(tr("Add personal events, import an .ics calendar, or export your events with your study sessions."))
+    render_towson_campus_events()
 
     with st.form("add_calendar_event_form", clear_on_submit=True):
         title = st.text_input(tr("Event title"))
@@ -2547,6 +2693,17 @@ st.markdown(
 SPANISH = {
     "Overview": "Resumen", "Courses": "Cursos", "Tasks": "Tareas", "Availability": "Disponibilidad",
     "Study plan": "Plan de estudio", "Evaluation": "Evaluación", "Degree tracker": "Progreso académico",
+    "Towson campus dates": "Fechas del campus de Towson",
+    "Upcoming events from Towson's official events calendar, refreshed every 15 minutes.": "Próximos eventos del calendario oficial de Towson, actualizado cada 15 minutos.",
+    "Towson events calendar": "Calendario de eventos de Towson",
+    "Registrar academic calendar": "Calendario académico del Registro",
+    "Open the Registrar calendar for academic term dates; they are not included in the events feed.": "Abre el calendario del Registro para consultar las fechas del semestre; estas no se incluyen en el feed de eventos.",
+    "Could not load Towson campus events: {error}": "No se pudieron cargar los eventos del campus de Towson: {error}",
+    "Academic dates are available from the official Registrar calendar link above.": "Las fechas académicas están disponibles en el enlace oficial del calendario del Registro.",
+    "No upcoming Towson events were found for the next 30 days.": "No se encontraron eventos próximos de Towson para los siguientes 30 días.",
+    "Showing the next {count} events.": "Se muestran los próximos {count} eventos.",
+    "View event": "Ver evento",
+    "Open degree tracker tools": "Abrir herramientas de progreso académico",
     "Study planner": "Planificador de estudio", "Towson Study Planner": "Planificador de estudio de Towson",
     "Towson University": "Universidad Towson", "Navigate": "Navegar", "Menu": "Menú", "Language": "Idioma",
     "Text size": "Tamaño del texto", "Standard": "Estándar", "Large": "Grande", "Extra large": "Muy grande",
@@ -3020,6 +3177,7 @@ def render_overview():
         st.markdown(f"#### {tr('Start with your courses')}")
         st.write(tr("Add courses, enter deadlines or import a syllabus, then set your weekly availability."))
         render_course_chat()
+    render_degree_tracker_taskbar()
 
 
 def render_courses():
@@ -4005,6 +4163,27 @@ def render_degree_tracker():
     )
 
 
+def render_degree_tracker_taskbar():
+    required_credits = max(float(st.session_state.required_credits), 1.0)
+    completed_credits = sum(
+        float(entry["credits"])
+        for entry in st.session_state.degree_entries
+        if entry["status"] == "Completed"
+    )
+    remaining_credits = max(required_credits - completed_credits, 0)
+    with st.container(border=True):
+        st.subheader(tr("Degree tracker"))
+        metric_cols = st.columns(2)
+        metric_cols[0].metric(tr("Completed credits"), f"{completed_credits:g}")
+        metric_cols[1].metric(tr("Credits remaining"), f"{remaining_credits:g}")
+        st.progress(
+            min(completed_credits / required_credits, 1.0),
+            text=tr("Progress toward degree"),
+        )
+        with st.expander(tr("Open degree tracker tools")):
+            render_degree_tracker()
+
+
 def render_course_chat():
     st.markdown(f'<div class="eyebrow">{tr("07 / Planning assistant")}</div>', unsafe_allow_html=True)
     st.title(tr("Course and curriculum planning chat"))
@@ -4290,7 +4469,7 @@ with st.sidebar:
         key=f"text_scale_{st.session_state.language}",
     )
     st.session_state.text_scale = scale_options[displayed_scales.index(selected_scale)]
-    pages = ["Overview", "Courses", "Tasks", "Availability", "Calendar", "Study plan", "Degree tracker", "Evaluation", "Course chat"]
+    pages = ["Overview", "Courses", "Tasks", "Availability", "Calendar", "Study plan", "Evaluation", "Course chat"]
     if st.session_state.pending_syllabus_course:
         pages.append("Review syllabus results")
     displayed_pages = [tr(value) for value in pages]
@@ -4332,8 +4511,6 @@ elif page == "Calendar":
     render_calendar()
 elif page == "Study plan":
     render_plan()
-elif page == "Degree tracker":
-    render_degree_tracker()
 elif page == "Course chat":
     render_course_chat()
 elif page == "Review syllabus results":
