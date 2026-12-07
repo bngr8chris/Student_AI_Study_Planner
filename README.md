@@ -1,5 +1,7 @@
 # Towson Study Planner
 
+https://towsonstudyaifinalprojectchrisandcraign.streamlit.app/
+
 A Streamlit app for turning course deadlines, workload, priorities, and weekly availability into a practical study schedule. The interface uses Towson-inspired black and gold, supports English and Spanish, and includes adjustable text sizing. Individual student accounts keep planner data separate. AI features use a server-side Google AI key. Students do not enter or store provider keys. API usage and limits are shared across users of the configured provider account.
 
 
