@@ -2,7 +2,9 @@
 
 A Streamlit app for turning course deadlines, workload, priorities, and weekly availability into a practical study schedule. The interface uses Towson-inspired black and gold, supports English and Spanish, and includes adjustable text sizing. Individual student accounts keep planner data separate. AI features use a server-side Google AI key. Students do not enter or store provider keys. API usage and limits are shared across users of the configured provider account.
 
-Students enter their major or intended program when creating an account and can set their academic classification and degree type in **Degree tracker**. The welcome page offers curriculum planning chat before any courses are added. The chat retrieves relevant excerpts from the selected catalog and can use saved courses, degree entries, syllabi, and assignments to recommend future-semester paths appropriate to the student's classification and program.
+
+
+Students enter their major or intended program when creating an account and can set their academic classification and degree type in the expandable degree tracker on **Overview**. The welcome page offers curriculum planning chat before any courses are added. The chat retrieves relevant excerpts from the selected catalog and can use saved courses, degree entries, syllabi, and assignments to recommend future-semester paths appropriate to the student's classification and program.
 
 ## Run locally
 
@@ -28,10 +30,10 @@ Students create an account from the login screen by entering a username, major o
 
 1. Add courses and set their typical difficulty and personal importance.
 2. Add assignments, exams, and milestones with deadlines and estimated hours. To upload a syllabus, use the single **Upload a syllabus for a class** control on **Tasks**, choose the class it belongs to, and upload a PDF, Markdown, or text file. Syllabi and their analysis stay separated by class; upload a replacement there when a class syllabus changes. The **Courses** page lists every class and its saved extraction—overview, weekly topics, grading, and suggested tasks—in an expandable class card. Google AI analyzes the syllabus; review the proposed tasks on the **Review syllabus results** screen and accept them to add them to your planner. PDF extraction reads selectable text; scanned PDFs need OCR first.
-3. Set available study hours for each weekday and a preferred time of day.
+3. Set available study hours for each weekday and a preferred time of day. Add personal events on **Calendar**, import an `.ics` calendar, and export your saved events with the next 14 days of study sessions. Calendar also displays upcoming Towson Events entries and links to the official Events and Registrar calendars.
 4. Review the priority queue and the rolling 14-day schedule. Each scheduled block is up to one hour and names a concrete activity.
-5. Update completed hours, task status, deadlines, or availability. The schedule is recalculated from the current data on each app update.
-6. Use **Degree tracker** to set a target graduation year, enter completed courses and grades, and plan future courses by term. Review completed/planned credits, edit the transcript, and import or download it as CSV.
+5. Update completed hours, task status, deadlines, availability, or calendar events. The schedule is recalculated from the current data on each app update.
+6. On **Overview**, open the degree tracker panel to set a target graduation year, enter completed courses and grades, and plan future courses by term. Review completed/planned credits, edit the transcript, and import or download it as CSV.
 
 The transcript and syllabus data are private to the signed-in account in the app's SQLite database. Download the transcript CSV as an additional backup.
 
